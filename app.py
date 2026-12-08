@@ -14,25 +14,35 @@ MODEL_ID = "gemini-2.5-flash"
 MAX_CONTEXT_CHARS = 120_000
 
 
+def clean_key(raw_key: object) -> str:
+    """Normalize API key string by stripping whitespace and wrapping quotes."""
+    if not raw_key:
+        return ""
+    val = str(raw_key).strip()
+    if len(val) >= 2 and ((val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'"))):
+        val = val[1:-1].strip()
+    return val
+
+
 def get_api_key() -> str:
-    """Resolve GEMINI_API_KEY from Streamlit secrets, environment, or sidebar."""
+    """Resolve GEMINI_API_KEY from Streamlit secrets, environment, or session state."""
     try:
-        secret_key = st.secrets.get("GEMINI_API_KEY", "")
+        secret_key = clean_key(st.secrets.get("GEMINI_API_KEY", ""))
         if secret_key:
-            return str(secret_key).strip()
+            return secret_key
     except Exception:
         pass
 
-    env_key = os.getenv("GEMINI_API_KEY", "").strip()
+    env_key = clean_key(os.getenv("GEMINI_API_KEY", ""))
     if env_key:
         return env_key
 
-    return st.session_state.get("sidebar_api_key", "").strip()
+    return clean_key(st.session_state.get("gemini_api_key_input", ""))
 
 
 def get_gemini_client(api_key: str) -> genai.Client:
     """Create a GenAI client with the resolved API key."""
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=clean_key(api_key))
 
 
 def extract_pdf_text(uploaded_file) -> str:
@@ -67,8 +77,7 @@ def extract_url_text(url: str) -> str:
         tag.decompose()
 
     lines = [line.strip() for line in soup.get_text(separator="\n").splitlines() if line.strip()]
-    text = "\n".join(lines)
-    return text.strip()
+    return "\n".join(lines).strip()
 
 
 def build_sources_context(sources: List[Dict], max_chars: int = MAX_CONTEXT_CHARS) -> str:
@@ -101,7 +110,11 @@ def run_gemini(
     temperature: float = 0.3,
 ) -> str:
     """Send a prompt to Gemini Flash and return response text."""
-    client = get_gemini_client(api_key)
+    normalized_key = clean_key(api_key)
+    if not normalized_key:
+        raise ValueError("Gemini API key is empty after trimming whitespace.")
+
+    client = get_gemini_client(normalized_key)
     config = types.GenerateContentConfig(
         temperature=temperature,
         system_instruction=system_instruction or None,
@@ -178,11 +191,17 @@ def init_session_state() -> None:
         "mindmap_output": "",
         "study_notes_output": "",
         "quiz_output": "",
-        "sidebar_api_key": "",
+        "gemini_api_key_input": "",
+        "key_verified": False,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
+
+
+def on_api_key_change() -> None:
+    """Reset verification badge when the user edits the API key input."""
+    st.session_state.key_verified = False
 
 
 def main() -> None:
@@ -201,17 +220,28 @@ def main() -> None:
     # Sidebar: API Key & Sources Manager
     with st.sidebar:
         st.header("🔑 Gemini API Key")
+        st.text_input(
+            "Enter Gemini API Key",
+            type="password",
+            key="gemini_api_key_input",
+            on_change=on_api_key_change,
+            help="Paste your key from Google AI Studio and press Enter, or set GEMINI_API_KEY in secrets/env.",
+        )
+
         api_key = get_api_key()
-        if not api_key:
-            st.text_input(
-                "Enter Gemini API Key",
-                type="password",
-                key="sidebar_api_key",
-                help="Get a key from Google AI Studio or set GEMINI_API_KEY in secrets/env.",
-            )
-            api_key = get_api_key()
+        if api_key:
+            st.success("API key detected in session/environment")
+            if st.button("Test API Connection", use_container_width=True):
+                with st.spinner("Testing Gemini API key..."):
+                    try:
+                        ping = run_gemini(api_key=api_key, prompt="Reply with OK only.", temperature=0.0)
+                        st.session_state.key_verified = bool(ping)
+                        st.success(f"Connected! Model responded: {ping}")
+                    except Exception as exc:
+                        st.session_state.key_verified = False
+                        st.error(f"API key check failed: {exc}")
         else:
-            st.success("API key configured")
+            st.info("No API key found yet. Paste one above and press Enter.")
 
         st.divider()
         st.header("📥 Add Sources")
@@ -338,8 +368,9 @@ def main() -> None:
 
         user_question = st.chat_input("Ask anything about your uploaded PDFs, links, or notes...")
         if user_question:
-            if not api_key:
-                st.error("Missing Gemini API key.")
+            current_key = get_api_key()
+            if not current_key:
+                st.error("Please provide a Gemini API Key in the sidebar or via GEMINI_API_KEY.")
             elif not context_text:
                 st.error("Please add at least one active source first.")
             else:
@@ -364,7 +395,7 @@ def main() -> None:
                     with st.spinner("Thinking with Gemini Flash..."):
                         try:
                             answer = run_gemini(
-                                api_key=api_key,
+                                api_key=current_key,
                                 prompt=prompt,
                                 system_instruction="You are a precise research assistant grounded in user-provided sources.",
                                 temperature=0.2,
